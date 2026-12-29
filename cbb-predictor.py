@@ -255,6 +255,8 @@ FETCH_LIVE_SCORES = True               # fill in final scores from ESPN's live s
                                        # source only updates during the day, so last night's results would otherwise be missing)
 FETCH_ODDS = True                      # look up today's betting lines from ESPN's public scoreboard (shown, not used)
 TRAP_TOP_N = 64                        # the Trapezoid and efficiency-landscape charts show the top N teams by efficiency margin
+VALUE_MIN_PTS = 1.0                    # Value tab: list a team when the model rates it at least this many points better than Vegas
+VALUE_MAX_SPREAD = 10.0                # Value tab: only games with a Vegas spread this close or closer (skips blowouts)
 MARKET_FLAG_PTS = 10.0                 # flag a game when the model differs from the moneyline by this many points
 COMPARE_CONFIGS = True                 # run the walk-forward set-up comparison (simpler models vs the shipped one)
 
@@ -2260,6 +2262,8 @@ table.mp td{vertical-align:middle}.mp-row{cursor:pointer}.mp-row:hover td{backgr
 .mp-res{font-weight:700;white-space:nowrap}.mp-res.ok{color:#2e9e5b}.mp-res.no{color:#c0392b}
 .mp-sub{display:block;font-size:11.5px;color:var(--muted);font-weight:500;margin-top:1px;white-space:nowrap}
 .mp-line b{font-variant-numeric:tabular-nums}.mp-dog{font-size:10.5px;font-weight:700;color:#d98a1f;background:#d98a1f22;border-radius:999px;padding:0 6px;margin-left:4px}
+.mp-fav{font-size:10.5px;font-weight:700;color:var(--muted);background:var(--bar);border-radius:999px;padding:0 6px;margin-left:4px}
+.mp-gap b{color:var(--pos)}
 .mp-edge{font-weight:700}.mp-edge.pos{color:var(--pos)}.mp-edge.neg{color:var(--neg)}.mp-edge.far{color:#d98a1f}.mp-na{color:var(--muted)}
 .mp-summary{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13.5px;color:var(--muted);margin:0 0 8px}.mp-summary b{color:var(--text)}
 table.mpx td{vertical-align:middle;white-space:nowrap}table.mpx th{white-space:nowrap}
@@ -2924,6 +2928,94 @@ def write_html_report(pred, report, st, names, logos, tuning, charts=None):
                        'own line underneath. Lines are shown for context only; the model never uses them.</p>'
                        '<div class="scroll"><table class="mp mpx sortable">' + head_ + "".join(mp_rows) + '</table></div></div>')
 
+    # ---- value tab: every team the model rates better than Vegas by VALUE_MIN_PTS or more ----
+    v_rows = []
+    for gi, r in enumerate(rows_):
+        sp_ = r.get("v_spread")
+        if not nz(sp_) or abs(sp_) > VALUE_MAX_SPREAD:
+            continue
+        pm_ = round(r["pred_margin"] * 2) / 2                  # model margin, home team
+        diff = pm_ - sp_                                       # > 0: model likes home more than Vegas does
+        if abs(diff) < VALUE_MIN_PTS:
+            continue
+        home_side = diff > 0
+        team, opp = (r["home_id"], r["away_id"]) if home_side else (r["away_id"], r["home_id"])
+        v_line = -sp_ if home_side else sp_                    # Vegas line for this team (+ = getting points)
+        m_line = -pm_ if home_side else pm_                    # model line for this team
+        gap = abs(diff)
+        pv = r["p_home"] if home_side else 1 - r["p_home"]
+        vp_ = r.get("v_prob")
+        qv = (vp_ if home_side else 1 - vp_) if nz(vp_) else None
+        ml_ = r.get("v_ml_home") if home_side else r.get("v_ml_away")
+        mlo = r.get("v_ml_away") if home_side else r.get("v_ml_home")
+        role = "pick'em" if abs(sp_) < 0.25 else ("fav" if v_line < 0 else "dog")
+        tag = f'<span class="mp-dog">{role}</span>' if role == "dog" else (f'<span class="mp-fav">{role}</span>' if role == "fav" else "")
+        if role == "dog" and pv > 0.5:
+            tag += ' <span class="mp-dog">picked to win</span>'
+        if qv is not None:
+            edge = (pv - qv) * 100
+            vcell = f'<td class="num" data-label="Vegas" data-v="{qv * 100:.2f}">{qv * 100:.0f}%</td>'
+            ecell = f'<td class="num mp-edge {"pos" if edge > 0 else "neg"}" data-label="Edge" data-v="{edge:.2f}">{edge:+.0f}</td>'
+        else:
+            vcell = '<td class="num mp-na" data-label="Vegas" data-v="-999">-</td>'
+            ecell = '<td class="num mp-na" data-label="Edge" data-v="-999">-</td>'
+        ev_txt = ""
+        if nz(ml_):
+            profit = ml_ if ml_ > 0 else 100 * 100 / abs(ml_)
+            ev = pv * profit - (1 - pv) * 100
+            ev_txt = f'<span class="mp-sub">EV {"+" if ev >= 0 else "-"}${abs(ev):.0f} per $100</span>'
+        mlcell = (f'<td class="mp-line" data-label="Moneyline" data-v="{ml_ if nz(ml_) else 0}"><b>{ml_txt(ml_)}</b>'
+                  f'<span class="mp-sub">opp {ml_txt(mlo)}</span>{ev_txt}</td>')
+        tot_ = r.get("v_total")
+        pt = r["pred_total"]
+        tcell = (f'<td class="mp-line" data-label="Total" data-v="{tot_ if nz(tot_) else pt:.1f}"><b>{("O/U " + format(tot_, "g")) if nz(tot_) else "-"}</b>'
+                 f'<span class="mp-sub">model {pt:.0f}{(" (" + ("over" if pt > tot_ else "under") + ")") if nz(tot_) and abs(pt - tot_) >= 0.5 else ""}</span></td>')
+        s_t = r["score_home"] if home_side else r["score_away"]
+        s_o = r["score_away"] if home_side else r["score_home"]
+        res, rv = '<span class="mp-sub">not played</span>', 0
+        if r.get("completed"):
+            fa, fh = int(r["away_score"]), int(r["home_score"])
+            mt = (fh - fa) if home_side else (fa - fh)          # this team's final margin
+            cov = mt + v_line                                  # > 0: covered the Vegas line
+            won = mt > 0
+            rv = 1 if cov > 0 else (-1 if cov < 0 else 0)
+            res = (f'<span class="mp-res {"ok" if cov > 0 else ("no" if cov < 0 else "")}">'
+                   f'{"covered" if cov > 0 else ("push" if cov == 0 else "no cover")}</span>'
+                   f'<span class="mp-sub">{"won" if won else "lost"} {max(fa, fh) if won else min(fa, fh)}&ndash;{min(fa, fh) if won else max(fa, fh)}</span>')
+        tip_ = f'{r["tip"]:%I:%M %p}'.lstrip("0")
+        at_ = "vs" if r["neutral"] or home_side else "@"
+        v_rows.append((gap,
+            f'<tr class="mp-row" data-g="{gi}">'
+            f'<td class="num mp-rank" data-label="#" data-v="{{RANK}}">{{RANK}}</td>'
+            f'<td class="mp-pick" data-label="Team">{tm(team, True)} {tag}'
+            f'<span class="mp-sub">{at_} {e(names(opp))} &middot; {e(tip_)}</span></td>'
+            f'<td class="num mp-gap" data-label="Gap" data-v="{gap:.2f}"><b>{gap:g} pts</b></td>'
+            f'<td class="mp-conf" data-label="Model" data-v="{pv * 100:.2f}"><b>{pv * 100:.0f}%</b><span class="bar"><span class="fill" style="width:{pv * 100:.1f}%"></span></span></td>'
+            f'{vcell}{ecell}'
+            f'<td class="mp-line" data-label="Spread" data-v="{v_line:.2f}"><b>{line_txt(v_line)}</b><span class="mp-sub">model {line_txt(m_line)}</span></td>'
+            f'{mlcell}{tcell}'
+            f'<td class="mp-sc" data-label="Model score" data-v="{s_t + s_o}">{s_t}&ndash;{s_o}<span class="mp-sub">team first</span></td>'
+            f'<td data-label="Result" data-v="{rv}">{res}</td></tr>'))
+    v_rows.sort(key=lambda t: -t[0])
+    v_body = "".join(h_.replace("{RANK}", str(i)) for i, (_, h_) in enumerate(v_rows, 1))
+    n_dog = sum(1 for _, h_ in v_rows if '<span class="mp-dog">dog</span>' in h_)
+    if v_rows:
+        value_html = ('<div class="toppane" id="p-value" hidden>'
+                      f'<div class="mp-summary"><span><b>{len(v_rows)}</b> teams the model rates better than Vegas</span>'
+                      f'<span><b>{n_dog}</b> underdogs</span><span><b>{len(v_rows) - n_dog}</b> favorites / pick\'ems</span></div>'
+                      f'<p class="note" style="margin-top:0">Games with a Vegas spread of {VALUE_MAX_SPREAD:g} or less only. Every game where the model\'s line is at least {VALUE_MIN_PTS:g} point'
+                      f'{"" if VALUE_MIN_PTS == 1 else "s"} better for one team than the Vegas spread, biggest gap first. The team listed is the one '
+                      'the model likes more than Vegas does; it is not always the model\'s pick to win (an underdog can be value at +10 when the '
+                      'model has it losing by 4). <b>Gap</b> = model line minus Vegas line, in points. <b>EV</b> = expected profit on a $100 '
+                      'moneyline bet if the model\'s win chance is right. Big gaps can also mean the market knows something the model does not '
+                      '(injuries, lineup news). Click a column to sort, tap a game to open it.</p>'
+                      '<div class="scroll"><table class="mp mpx sortable"><tr><th class="num">#</th><th>Team</th><th class="num">Gap</th>'
+                      '<th>Model</th><th class="num">Vegas</th><th class="num">Edge</th><th>Spread</th><th>Moneyline</th><th>Total</th>'
+                      f'<th>Model score</th><th>Result</th></tr>{v_body}</table></div></div>')
+    else:
+        value_html = ('<div class="toppane" id="p-value" hidden><p class="note">No betting lines found for these games yet '
+                      '(they usually appear the day before), so there is nothing to compare.</p></div>')
+
     # ---- record & accuracy ----
     rec = report.get("record")
     record_section = ""
@@ -3125,13 +3217,14 @@ st.textContent=c.join(''); document.head.appendChild(st)}})();</script></head><b
 <p class="sub">Generated {stamp}. {len(rows_)} games. Pick a game on the left (or search for a team), then use the tabs. Confidence is the win
 probability of the picked team; the predicted score splits a projected total using that probability. Green marks the stronger side, red the weaker.</p>
 {test_note}
-<nav class="toptabs"><button type="button" class="toptab" data-p="p-games">Games</button><button type="button" class="toptab" data-p="p-modelpicks">Model picks</button><button type="button" class="toptab" data-p="p-charts">Charts</button><button type="button" class="toptab" data-p="p-model">Record &amp; accuracy</button><button type="button" class="toptab" data-p="p-league">Teams &amp; ratings</button></nav>
+<nav class="toptabs"><button type="button" class="toptab" data-p="p-games">Games</button><button type="button" class="toptab" data-p="p-modelpicks">Model picks</button><button type="button" class="toptab" data-p="p-value">Value</button><button type="button" class="toptab" data-p="p-charts">Charts</button><button type="button" class="toptab" data-p="p-model">Record &amp; accuracy</button><button type="button" class="toptab" data-p="p-league">Teams &amp; ratings</button></nav>
 <div class="toppane" id="p-games">
 {latest_html}
 {edges_html}
 <div class="app"><div class="gside"><input class="gsearch" placeholder="Search a team..."><div class="glist">{"".join(items)}</div></div><div class="gview">{"".join(cards)}</div></div>
 </div>
 {modelpicks_html}
+{value_html}
 {charts_html}
 <div class="toppane" id="p-model" hidden><div class="secgroup">{record_section}{perf_section}{ab_section}</div></div>
 <div class="toppane" id="p-league" hidden><div class="secgroup">{teams_html}</div></div>
