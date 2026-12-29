@@ -82,6 +82,26 @@ TIMEZONE = "America/Chicago"           # game days and tip times are shown in th
 _e = os.environ.get
 if _e("CBB_PREDICT_DATE"):
     PREDICT_DATE = _e("CBB_PREDICT_DATE").strip()
+
+
+def _clean_date(x):
+    """Pull a YYYY-MM-DD (or M/D/YYYY) date out of whatever was typed; None if there isn't one."""
+    if not x:
+        return None
+    t = str(x).strip()
+    m_ = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", t) or None
+    if m_:
+        return f"{m_.group(1)}-{int(m_.group(2)):02d}-{int(m_.group(3)):02d}"
+    m_ = re.search(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", t)
+    if m_:
+        y = int(m_.group(3))
+        return f"{y + 2000 if y < 100 else y}-{int(m_.group(1)):02d}-{int(m_.group(2)):02d}"
+    print(f"  ! could not read the date '{t}'; predicting the next day with games instead (use YYYY-MM-DD)")
+    return None
+
+
+PREDICT_DATE = _clean_date(PREDICT_DATE)
+AS_OF_DATE = _clean_date(AS_OF_DATE)
 if _e("CBB_AS_OF"):
     AS_OF_DATE = _e("CBB_AS_OF").strip()
 if _e("CBB_SEASON"):
@@ -231,6 +251,8 @@ REPORT_FILENAME = "cbb_predictions.html"
 OPEN_REPORT_IN_BROWSER = not os.environ.get("CI")
 LOGO_MODE = "embed"                    # "embed" (logos baked into the file), "link" (needs internet to view) or "none"
 LOGO_PX = 64
+FETCH_LIVE_SCORES = True               # fill in final scores from ESPN's live scoreboard for yesterday and today (the data
+                                       # source only updates during the day, so last night's results would otherwise be missing)
 FETCH_ODDS = True                      # look up today's betting lines from ESPN's public scoreboard (shown, not used)
 TRAP_TOP_N = 64                        # the Trapezoid and efficiency-landscape charts show the top N teams by efficiency margin
 MARKET_FLAG_PTS = 10.0                 # flag a game when the model differs from the moneyline by this many points
@@ -354,8 +376,10 @@ def load_season_files(seasons, cur):
             (pd.concat(players, ignore_index=True) if players else pd.DataFrame(columns=PLAYER_COLS)))
 
 
-def build_games(sched):
-    """One row per game: ids, local game day and tip time, site, scores, completion."""
+def build_games(sched, finals=None):
+    """One row per game: ids, local game day and tip time, site, scores, completion.
+    finals: {game_id: (home_id, home_score, away_id, away_score)} from the live scoreboard, for games the data
+    source has not caught up on yet."""
     g = sched.copy()
     for c in SCHED_COLS:
         if c not in g.columns:
@@ -376,6 +400,16 @@ def build_games(sched):
     g["conf_game"] = g["conference_competition"].astype(str).str.lower().isin(["true", "1", "1.0"]).astype(int)
     for c in ("home_score", "away_score", "status_period"):
         g[c] = pd.to_numeric(g[c], errors="coerce")
+    if finals:
+        for i, gid, hid in zip(g.index, g["game_id"].values, g["home_id"].values):
+            f_ = finals.get(int(gid))
+            if f_ is None:
+                continue
+            hs, as_ = (f_[1], f_[3]) if f_[0] == hid else (f_[3], f_[1])
+            if not (pd.notna(g.at[i, "home_score"]) and g.at[i, "home_score"] + g.at[i, "away_score"] > 0
+                    and str(g.at[i, "status_type_completed"]).lower() in ("true", "1", "1.0")):
+                g.at[i, "home_score"], g.at[i, "away_score"] = hs, as_
+                g.at[i, "status_type_completed"] = True
     done = g["status_type_completed"].astype(str).str.lower().isin(["true", "1", "1.0"])
     done &= g["home_score"].notna() & g["away_score"].notna() & ((g["home_score"] + g["away_score"]) > 0)
     if AS_OF_DATE:                                        # test mode: hide everything from that day on
@@ -1822,6 +1856,51 @@ def _num(x):
         return np.nan
 
 
+_SCOREBOARD = {}
+
+
+def fetch_scoreboard(d):
+    """ESPN's public scoreboard JSON for one day (D1 games), cached per run. None if it can't be reached."""
+    key = f"{d:%Y%m%d}"
+    if key not in _SCOREBOARD:
+        url = ("https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard"
+               f"?dates={key}&groups=50&limit=500")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                _SCOREBOARD[key] = json.loads(resp.read().decode("utf-8"))
+        except Exception as ex:
+            print(f"  ! ESPN scoreboard for {d:%b %d} unavailable ({ex})")
+            _SCOREBOARD[key] = None
+    return _SCOREBOARD[key]
+
+
+def fetch_live_finals(days):
+    """{game_id: (home_id, home_score, away_id, away_score)} for games ESPN lists as final on these days."""
+    out = {}
+    if not FETCH_LIVE_SCORES or AS_OF_DATE:
+        return out
+    for d in days:
+        data = fetch_scoreboard(d)
+        for ev in (data or {}).get("events", []):
+            try:
+                st = (ev.get("status") or {}).get("type") or {}
+                if not st.get("completed"):
+                    continue
+                comp = ev["competitions"][0]
+                h = next(c for c in comp["competitors"] if c.get("homeAway") == "home")
+                a = next(c for c in comp["competitors"] if c.get("homeAway") == "away")
+                hs, as_ = float(h.get("score")), float(a.get("score"))
+                if hs + as_ <= 0:
+                    continue
+                out[int(ev["id"])] = (int(h.get("id") or h["team"]["id"]), hs, int(a.get("id") or a["team"]["id"]), as_)
+            except Exception:
+                continue
+    if out:
+        print(f"  Live scoreboard: {len(out)} final(s) for {', '.join(f'{d:%b %d}' for d in days)}")
+    return out
+
+
 def fetch_odds(days):
     """{game_id: {spread (positive = home favored), total, ml_home, ml_away, prob}} from ESPN's public scoreboard.
     Shown on the cards for context only; the model never uses it. Anything that fails is skipped."""
@@ -1829,14 +1908,8 @@ def fetch_odds(days):
     if not FETCH_ODDS:
         return out
     for d in days:
-        url = ("https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard"
-               f"?dates={d:%Y%m%d}&groups=50&limit=500")
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except Exception as ex:
-            print(f"  ! betting lines for {d:%b %d} unavailable ({ex})")
+        data = fetch_scoreboard(d)
+        if not data:
             continue
         for ev in data.get("events", []):
             try:
@@ -1875,6 +1948,8 @@ def fetch_odds(days):
                     prob = ph / (ph + pa)
                     if spread == spread and spread != 0 and (spread > 0) != (prob > 0.5):
                         spread = -spread                   # trust the moneylines for the sign
+                if prob != prob and spread == spread:      # moneyline off the board (big mismatches): estimate from the spread
+                    prob = NormalDist(0, MARGIN_SD or 11.0).cdf(spread)
                 out[int(ev["id"])] = dict(spread=spread, total=_num(odds.get("overUnder")), ml_home=mlh, ml_away=mla, prob=prob)
             except Exception:
                 continue
@@ -2183,6 +2258,20 @@ table.mp td{vertical-align:middle}.mp-row{cursor:pointer}.mp-row:hover td{backgr
 .mp-pick .tl{font-weight:800;color:var(--accent)}.mp-conf{min-width:150px}.mp-conf .bar{margin-top:3px;max-width:140px}
 .mp-v{font-size:13px;color:var(--muted);white-space:nowrap}.mp-v.far{color:#d98a1f;font-weight:700}
 .mp-res{font-weight:700;white-space:nowrap}.mp-res.ok{color:#2e9e5b}.mp-res.no{color:#c0392b}
+.mp-sub{display:block;font-size:11.5px;color:var(--muted);font-weight:500;margin-top:1px;white-space:nowrap}
+.mp-line b{font-variant-numeric:tabular-nums}.mp-dog{font-size:10.5px;font-weight:700;color:#d98a1f;background:#d98a1f22;border-radius:999px;padding:0 6px;margin-left:4px}
+.mp-edge{font-weight:700}.mp-edge.pos{color:var(--pos)}.mp-edge.neg{color:var(--neg)}.mp-edge.far{color:#d98a1f}.mp-na{color:var(--muted)}
+.mp-summary{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13.5px;color:var(--muted);margin:0 0 8px}.mp-summary b{color:var(--text)}
+table.mpx td{vertical-align:middle;white-space:nowrap}table.mpx th{white-space:nowrap}
+@media (max-width:760px){
+ table.mpx,table.mpx tbody{display:block;width:100%}table.mpx tr:first-child{display:none}
+ table.mpx tr.mp-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;padding:12px;margin-bottom:10px;
+   border:1px solid var(--line);border-radius:12px;background:var(--card)}
+ table.mpx td{display:block;border:0;padding:0;white-space:normal;text-align:left!important}
+ table.mpx td::before{content:attr(data-label);display:block;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:1px}
+ table.mpx td.mp-rank{display:none}table.mpx td.mp-pick{grid-column:1/-1}table.mpx td.mp-pick::before{display:none}
+ table.mpx .mp-conf .bar{max-width:none}
+}
 .secgroup>details.section{border:0;background:none;margin:0}.secgroup>details.section>summary{display:none}.secgroup>details.section>.inner{padding:0}
 .secnav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
 .secnav button{background:var(--card);color:var(--muted);border:1px solid var(--line);border-radius:999px;font:inherit;font-size:13px;font-weight:600;padding:5px 13px;cursor:pointer}
@@ -2632,6 +2721,24 @@ def write_html_report(pred, report, st, names, logos, tuning, charts=None):
         return f'<div class="vegas"><span class="k">Vegas</span>{a_row}{h_row}{sub}{mm}{ag}{flag}{ats}</div>'
 
     rows_ = pred["rows"]
+    latest_html = ""
+    rec0 = report.get("record")
+    if rec0 and rec0.get("rows"):
+        prev = [x for x in rec0["rows"] if x["day"] < pred["days"][0]]
+        if prev:
+            ld = max(x["day"] for x in prev)
+            lr = [x for x in prev if x["day"] == ld]
+            w_ = sum(x["ok"] for x in lr)
+            body = "".join(
+                f'<tr><td>{tm(x["away"])} @ {tm(x["home"])}</td><td>{tm(x["pick"])}</td><td class="num">{x["conf"] * 100:.0f}%</td>'
+                f'<td class="num">{e(x["score"])}</td><td><b style="color:{"#2e9e5b" if x["ok"] else "#c0392b"}">'
+                f'{"Correct" if x["ok"] else "Wrong"}</b></td></tr>' for x in sorted(lr, key=lambda x: -x["conf"]))
+            latest_html = (f'<details class="edges"><summary style="cursor:pointer"><b>Latest results, {ld:%a %b %d}: {w_}-{len(lr) - w_} '
+                           f'({100 * w_ / len(lr):.0f}%)</b> <span class="note">tap to see every game</span></summary>'
+                           '<div class="scroll" style="margin-top:8px"><table><tr><th>Game</th><th>Pick</th><th class="num">Confidence</th>'
+                           f'<th class="num">Final (away-home)</th><th>Result</th></tr>{body}</table></div>'
+                           '<div>D1-vs-D1 games, picked before tip-off by the model trained on earlier seasons (the same picks as the season '
+                           'record).</div></details>')
     has_odds = any(r.get("v_prob") == r.get("v_prob") and r.get("v_prob") is not None for r in rows_)
     # ---- where the model and the market disagree most ----
     edge_rows = []
@@ -2728,39 +2835,94 @@ def write_html_report(pred, report, st, names, logos, tuning, charts=None):
 </section>""")
 
     # ---- model picks summary ----
-    mp_rows = []
-    for rank_, (gi, r) in enumerate(sorted(enumerate(rows_), key=lambda t: -max(t[1]["p_home"], 1 - t[1]["p_home"])), 1):
-        conf = max(r["p_home"], 1 - r["p_home"]) * 100
-        vp_ = r.get("v_prob")
-        if vp_ is None or pd.isna(vp_):
-            veg = '<span class="mp-v">-</span>'
+    def nz(v):
+        return v is not None and not (isinstance(v, float) and np.isnan(v)) and not pd.isna(v)
+
+    def line_txt(x):
+        return "PK" if abs(x) < 0.25 else f"{x:+g}"
+
+    def ml_txt(v):
+        return "-" if not nz(v) else f"{int(v):+d}"
+
+    mp_rows, n_odds, n_agree, n_dogs = [], 0, 0, 0
+    order_ = sorted(enumerate(rows_), key=lambda t: -max(t[1]["p_home"], 1 - t[1]["p_home"]))
+    for rank_, (gi, r) in enumerate(order_, 1):
+        ph_pick = r["winner"] == r["home_id"]
+        mp_ = max(r["p_home"], 1 - r["p_home"])
+        conf = mp_ * 100
+        vp_, sp_, tot_ = r.get("v_prob"), r.get("v_spread"), r.get("v_total")
+        mlp, mlo = (r.get("v_ml_home"), r.get("v_ml_away")) if ph_pick else (r.get("v_ml_away"), r.get("v_ml_home"))
+        # model line for the picked team (negative = favored by that many)
+        pm_ = round(r["pred_margin"] * 2) / 2
+        m_line = -pm_ if ph_pick else pm_
+        has = nz(vp_) or nz(sp_)
+        n_odds += bool(has)
+        # Vegas columns
+        if nz(vp_):
+            vk = vp_ if ph_pick else 1 - vp_
+            edge = (mp_ - vk) * 100
+            vcell = f'<td class="num" data-label="Vegas" data-v="{vk * 100:.2f}">{vk * 100:.0f}%</td>'
+            ecls = "far" if abs(edge) >= MARKET_FLAG_PTS else ("pos" if edge >= 3 else ("neg" if edge <= -3 else ""))
+            ecell = f'<td class="num mp-edge {ecls}" data-label="Edge" data-v="{edge:.2f}">{edge:+.0f}</td>'
         else:
-            mk = vp_ if r["winner"] == r["home_id"] else 1 - vp_
-            veg = f'<span class="mp-v{" far" if abs(r["p_home"] - vp_) * 100 >= MARKET_FLAG_PTS else ""}">Vegas {mk * 100:.0f}%</span>'
-        res = ""
+            vcell = '<td class="num mp-na" data-label="Vegas" data-v="-999">-</td>'
+            ecell = '<td class="num mp-na" data-label="Edge" data-v="-999">-</td>'
+        if nz(sp_):
+            v_line = -sp_ if ph_pick else sp_
+            fav_ok = abs(sp_) < 0.25 or (sp_ > 0) == ph_pick
+            n_agree += fav_ok
+            n_dogs += (not fav_ok)
+            dog = '' if fav_ok else ' <span class="mp-dog">dog</span>'
+            scell = (f'<td class="mp-line" data-label="Spread" data-v="{v_line:.2f}"><b>{line_txt(v_line)}</b>{dog}'
+                     f'<span class="mp-sub">model {line_txt(m_line)}</span></td>')
+        else:
+            scell = (f'<td class="mp-line" data-label="Spread" data-v="999">-<span class="mp-sub">model {line_txt(m_line)}</span></td>')
+        mlcell = (f'<td class="mp-line" data-label="Moneyline" data-v="{mlp if nz(mlp) else 0}"><b>{ml_txt(mlp)}</b>'
+                  f'<span class="mp-sub">opp {ml_txt(mlo)}</span></td>')
+        pt = r["pred_total"]
+        tcell = (f'<td class="mp-line" data-label="Total" data-v="{tot_ if nz(tot_) else pt:.1f}"><b>{("O/U " + format(tot_, "g")) if nz(tot_) else "-"}</b>'
+                 f'<span class="mp-sub">model {pt:.0f}{(" (" + ("over" if pt > tot_ else "under") + ")") if nz(tot_) and abs(pt - tot_) >= 0.5 else ""}</span></td>')
+        res, rv = "", 0
         if r.get("completed"):
             fa, fh = int(r["away_score"]), int(r["home_score"])
-            ok = (r["winner"] == r["home_id"]) == (fh > fa)
-            res = f'<span class="mp-res {"ok" if ok else "no"}">{"&#10003;" if ok else "&#10007;"} {fa}&ndash;{fh}</span>'
-        mp_rows.append(f'<tr class="mp-row" data-g="{gi}"><td class="num">{rank_}</td><td class="mp-pick">{tm(r["winner"], True)}</td>'
-                       f'<td>{tm(r["away_id"])} <span class="at">{"vs" if r["neutral"] else "@"}</span> {tm(r["home_id"])}</td>'
-                       f'<td class="mp-conf"><b>{conf:.1f}%</b><span class="bar"><span class="fill" style="width:{conf:.1f}%"></span></span></td>'
-                       f'<td>{e(names(r["away_id"]))} {r["score_away"]} &ndash; {r["score_home"]} {e(names(r["home_id"]))}</td>'
-                       f'<td>{veg}</td><td>{res}</td></tr>')
-    upsets = [(gi, r) for gi, r in enumerate(rows_) if r.get("v_spread") == r.get("v_spread") and r.get("v_spread") is not None
-              and r["v_spread"] != 0 and (r["home_id"] if r["v_spread"] > 0 else r["away_id"]) != r["winner"]]
-    ups_html = ""
-    if upsets:
-        ups_html = ('<h3 style="margin-top:20px">Underdogs the model picks to win</h3><div class="scroll"><table class="mp">'
-                    + "".join(f'<tr class="mp-row" data-g="{gi}"><td class="mp-pick">{tm(r["winner"], True)}</td>'
-                              f'<td>{tm(r["away_id"])} {"vs" if r["neutral"] else "@"} {tm(r["home_id"])}</td>'
-                              f'<td class="num">model {max(r["p_home"], 1 - r["p_home"]) * 100:.0f}%</td>'
-                              f'<td class="num">Vegas {(r["v_prob"] if r["winner"] == r["home_id"] else 1 - r["v_prob"]) * 100:.0f}%</td></tr>'
-                              for gi, r in upsets) + '</table></div>')
-    modelpicks_html = ('<div class="toppane" id="p-modelpicks" hidden><p class="note" style="margin-top:0">Every game, most confident pick '
-                       'first. Tap a row to open that game.</p><div class="scroll"><table class="mp"><tr><th class="num">#</th><th>Pick</th>'
-                       '<th>Game</th><th>Confidence</th><th>Predicted score</th><th>Market</th><th>Result</th></tr>'
-                       + "".join(mp_rows) + '</table></div>' + ups_html + '</div>')
+            ok = ph_pick == (fh > fa)
+            rv = 1 if ok else -1
+            extra = []
+            if nz(sp_):
+                marg = (fh - fa) if ph_pick else (fa - fh)          # pick's margin
+                cov = marg - (sp_ if ph_pick else -sp_)              # pick's margin minus the points it was laying
+                extra.append("push" if abs(cov) < 0.01 else ("covered" if cov > 0 else "no cover"))
+            if nz(tot_):
+                tt = fa + fh
+                extra.append("push" if tt == tot_ else ("over" if tt > tot_ else "under"))
+            res = (f'<span class="mp-res {"ok" if ok else "no"}">{"&#10003;" if ok else "&#10007;"} {fa}&ndash;{fh}</span>'
+                   + (f'<span class="mp-sub">{" &middot; ".join(extra)}</span>' if extra else ""))
+        tip_ = f'{r["tip"]:%I:%M %p}'.lstrip("0")
+        mp_rows.append(
+            f'<tr class="mp-row" data-g="{gi}">'
+            f'<td class="num mp-rank" data-label="#" data-v="{rank_}">{rank_}</td>'
+            f'<td class="mp-pick" data-label="Pick">{tm(r["winner"], True)}'
+            f'<span class="mp-sub">{"vs" if r["neutral"] else ("vs" if ph_pick else "@")} {e(names(r["home_id"] if not ph_pick else r["away_id"]))} &middot; {e(tip_)}</span></td>'
+            f'<td class="mp-conf" data-label="Model" data-v="{conf:.2f}"><b>{conf:.0f}%</b><span class="bar"><span class="fill" style="width:{conf:.1f}%"></span></span></td>'
+            f'{vcell}{ecell}{scell}{mlcell}{tcell}'
+            f'<td class="mp-sc" data-label="Model score" data-v="{r["score_home"] + r["score_away"]}">'
+            f'{(r["score_home"], r["score_away"])[0 if ph_pick else 1]}&ndash;{(r["score_home"], r["score_away"])[1 if ph_pick else 0]}'
+            f'<span class="mp-sub">pick first</span></td>'
+            f'<td data-label="Result" data-v="{rv}">{res or "<span class=mp-sub>not played</span>"}</td></tr>')
+    summ = ""
+    if n_odds:
+        summ = (f'<div class="mp-summary"><span><b>{len(rows_)}</b> games</span><span><b>{n_odds}</b> with betting lines</span>'
+                f'<span>Model agrees with the Vegas favorite in <b>{n_agree}</b></span><span>Picks the underdog in <b>{n_dogs}</b></span></div>')
+    else:
+        summ = '<div class="mp-summary"><span>No betting lines found for these games yet (they usually appear the day before).</span></div>'
+    head_ = ('<tr><th class="num">#</th><th>Pick</th><th>Model</th><th class="num">Vegas</th><th class="num">Edge</th>'
+             '<th>Spread</th><th>Moneyline</th><th>Total</th><th>Model score</th><th>Result</th></tr>')
+    modelpicks_html = ('<div class="toppane" id="p-modelpicks" hidden>' + summ +
+                       '<p class="note" style="margin-top:0">Most confident pick first; click a column to sort, tap a game to open it. '
+                       '<b>Vegas</b> = the picked team\'s chance from the moneylines (vig removed). <b>Edge</b> = model minus Vegas, in points '
+                       f'(orange = {MARKET_FLAG_PTS:.0f}+ apart). Spread, moneyline and total are shown for the <b>picked team</b>, with the model\'s '
+                       'own line underneath. Lines are shown for context only; the model never uses them.</p>'
+                       '<div class="scroll"><table class="mp mpx sortable">' + head_ + "".join(mp_rows) + '</table></div></div>')
 
     # ---- record & accuracy ----
     rec = report.get("record")
@@ -2965,6 +3127,7 @@ probability of the picked team; the predicted score splits a projected total usi
 {test_note}
 <nav class="toptabs"><button type="button" class="toptab" data-p="p-games">Games</button><button type="button" class="toptab" data-p="p-modelpicks">Model picks</button><button type="button" class="toptab" data-p="p-charts">Charts</button><button type="button" class="toptab" data-p="p-model">Record &amp; accuracy</button><button type="button" class="toptab" data-p="p-league">Teams &amp; ratings</button></nav>
 <div class="toppane" id="p-games">
+{latest_html}
 {edges_html}
 <div class="app"><div class="gside"><input class="gsearch" placeholder="Search a team..."><div class="glist">{"".join(items)}</div></div><div class="gview">{"".join(cards)}</div></div>
 </div>
@@ -3002,9 +3165,10 @@ def main():
     cur = CURRENT_SEASON or season_of(today_local())
     PREDICT_SEASON = cur
     seasons = list(range(FIRST_SEASON, cur + 1))
-    print(f"Loading schedules and box scores {seasons[0]}-{seasons[-1]} (first run downloads ~30 MB, later runs use the cache) ...")
+    print(f"Loading schedules and box scores {seasons[0]}-{seasons[-1]} (the first run downloads ~85 MB, later runs use the cache) ...")
     sched, box, players = load_season_files(seasons, cur)
-    games = build_games(sched)
+    t_ = today_local()
+    games = build_games(sched, fetch_live_finals([t_ - pd.Timedelta(days=1), t_]))
     _DIR.update(team_directory(sched, box))
     names = lambda t: _DIR.get(t, {}).get("short", str(t))
     print(f"  {len(games):,} games ({int(games['completed'].sum()):,} completed), {len(box):,} team box scores, "
